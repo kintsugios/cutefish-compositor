@@ -43,9 +43,10 @@ std::optional<WindowRole> roleFromWayland(uint32_t role)
 class CutefishShellSurface : public compositor::SurfaceObserver
 {
 public:
-    CutefishShellSurface(wm::WindowManager* manager, compositor::Surface* surface,
+    CutefishShellSurface(WaylandCutefishShell* shell, compositor::Surface* surface,
                          wl_resource* resource)
-        : m_manager(manager)
+        : m_shell(shell)
+        , m_manager(shell->windowManager())
         , m_surface(surface)
         , m_resource(resource)
     {
@@ -55,6 +56,13 @@ public:
             sendWorkArea();
         });
         m_zonesChanged = m_manager->exclusiveZonesChanged.connect([this] { sendWorkArea(); });
+        // outputsChanged stays silent when the displays come back as they
+        // were, but a surface may have named another one in between.
+        if (auto* displays = m_manager->displayManager())
+            m_displaysChanged = displays->displaysChanged.connect([this](uint64_t, uint64_t) {
+                placeOnOutput();
+                sendWorkArea();
+            });
     }
 
     ~CutefishShellSurface() override
@@ -62,6 +70,7 @@ public:
         // The resource is going: nothing is sent on it any more.
         m_outputsChanged.reset();
         m_zonesChanged.reset();
+        m_displaysChanged.reset();
         m_resource = nullptr;
         if (m_surface) {
             m_surface->removeSurfaceObserver(this);
@@ -89,15 +98,9 @@ public:
 
     bool setOutput(const std::string& name)
     {
-        auto* displays = m_manager->displayManager();
-        if (!displays || !displays->applied())
+        if (!m_shell->mayNameOutput(name))
             return false;
-        const auto& logical = displays->applied()->logicalDisplays;
-        if (std::none_of(logical.begin(), logical.end(), [&](const auto& output) {
-                return output.waylandName == name;
-            })) {
-            return false;
-        }
+        // Without the output for now, the surface is placed once it is there.
         m_metadata.outputName = name;
         placeOnOutput();
         apply();
@@ -154,11 +157,9 @@ private:
         const base::Rect output = outputBounds();
         if (output.isEmpty() || (m_metadata.hasPosition && m_metadata.position == output.topLeft()))
             return;
-        const bool placed = m_metadata.hasPosition;
         m_metadata.position = output.topLeft();
         m_metadata.hasPosition = true;
-        if (placed)
-            apply();
+        apply();
     }
 
     // Relative to the output's origin, where the desktop is placed.
@@ -178,6 +179,7 @@ private:
                                                  area.height());
     }
 
+    WaylandCutefishShell* m_shell = nullptr;
     wm::WindowManager* m_manager = nullptr;
     compositor::Surface* m_surface = nullptr;
     wl_resource* m_resource = nullptr;
@@ -185,6 +187,7 @@ private:
     std::optional<base::Rect> m_sentWorkArea;
     base::Subscription m_outputsChanged;
     base::Subscription m_zonesChanged;
+    base::Subscription m_displaysChanged;
 };
 
 void shellSurfaceDestroy(wl_client*, wl_resource* resource)
@@ -273,7 +276,7 @@ void shellGetShellSurface(wl_client* client, wl_resource* resource, uint32_t id,
     }
 
     auto shellSurface =
-        std::make_unique<CutefishShellSurface>(shell->windowManager(), surface, shellSurfaceResource);
+        std::make_unique<CutefishShellSurface>(shell, surface, shellSurfaceResource);
     // An unconfigured shell surface is already claimed, so a second
     // get_shell_surface on the same wl_surface is caught above.
     shell->windowManager()->setShellMetadata(surface, ShellWindowMetadata {});
@@ -312,6 +315,27 @@ WaylandCutefishShell::WaylandCutefishShell(wm::WindowManager* windowManager,
     : m_windowManager(windowManager)
     , m_privileged(privileged)
 {
+    m_outputsChanged = m_windowManager->outputsChanged.connect([this] { rememberOutputs(); });
+}
+
+void WaylandCutefishShell::rememberOutputs()
+{
+    const auto* displays = m_windowManager->displayManager();
+    if (!displays || !displays->applied())
+        return;
+    for (const auto& logical : displays->applied()->logicalDisplays)
+        m_announcedOutputs.insert(logical.waylandName);
+}
+
+bool WaylandCutefishShell::mayNameOutput(const std::string& name)
+{
+    const auto* displays = m_windowManager->displayManager();
+    if (!displays)
+        return false;
+    if (!displays->applied() || displays->applied()->logicalDisplays.empty())
+        return true;
+    rememberOutputs();
+    return m_announcedOutputs.contains(name);
 }
 
 wl_global* createCutefishShellGlobal(wl_display* display, WaylandCutefishShell* shell)

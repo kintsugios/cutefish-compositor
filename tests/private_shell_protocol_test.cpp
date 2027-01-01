@@ -726,4 +726,73 @@ TEST_F(PrivateShellProtocolTest, ADesktopOnANamedOutputHearsTheShellsReservation
     windowManager.setDisplayManager(nullptr);
 }
 
+TEST_F(PrivateShellProtocolTest, ADesktopMayNameItsOutputWhileTheDisplaysAreReconfigured)
+{
+    display::DisplayManager displays;
+    const auto physical = [](const char *id) {
+        display::DisplaySnapshot snapshot;
+        snapshot.sessionId = display::DisplayId(id);
+        snapshot.persistentKey = std::string("edid-") + id;
+        snapshot.portKey = std::string("port-") + id;
+        snapshot.connectorName = id;
+        snapshot.devicePath = "/dev/dri/card0";
+        snapshot.physicalSizeMm = {600, 340};
+        snapshot.modes = {{kOutput.size(), 60000, 148500, kOutput.width() + 100, kOutput.height() + 50, 0, "mode", true}};
+        snapshot.currentMode = snapshot.modes.front();
+        return snapshot;
+    };
+    const auto logical = [](const char *id, const base::Rect &bounds, bool primary) {
+        return display::LogicalDisplay {display::DisplayId(id),
+                                        {display::DisplayId(id)},
+                                        std::string("Cutefish-") + id,
+                                        bounds,
+                                        bounds,
+                                        *compositor::OutputScale::fromNumerator(120),
+                                        display::DisplayRotation::Normal,
+                                        primary};
+    };
+    const base::Rect right(800, 0, 800, 600);
+    ASSERT_TRUE(displays.installHardware({"instance", "seat0", 1, {physical("a"), physical("b")}}));
+    ASSERT_TRUE(displays.installApplied(
+            {"instance", 1, 1, {}, {logical("a", kOutput, true), logical("b", right, false)}, {}}));
+    windowManager.setDisplayManager(&displays);
+
+    run([&](Client &c) {
+        ASSERT_TRUE(c.bindShell());
+        XdgWindow *desktop = makeDesktop(c);
+        cutefish_shell_surface_v1_set_output(desktop->shellSurface, "Cutefish-a");
+        c.map(desktop, kOutput.size());
+
+        // Nothing applied, as while a monitor is being unplugged.
+        check([&] {
+            displays.clearApplied(1);
+            windowManager.setOutputBounds({});
+        });
+        cutefish_shell_surface_v1_set_output(desktop->shellSurface, "Cutefish-b");
+        c.sync();
+
+        // The displays are back: the desktop is placed on the one it named.
+        check([&] {
+            EXPECT_TRUE(displays.installApplied(
+                    {"instance", 1, 2, {}, {logical("a", kOutput, true), logical("b", right, false)}, {}}));
+            windowManager.setOutputBounds(base::Rect(0, 0, 1600, 600));
+        });
+        c.sync();
+        check([&] {
+            const auto windows = windowManager.windows();
+            ASSERT_EQ(1u, windows.size());
+            EXPECT_EQ(right.topLeft(), windows.front()->bounds().topLeft());
+        });
+
+        // Gone for good, but the client has not heard of it yet.
+        check([&] {
+            EXPECT_TRUE(displays.installApplied({"instance", 1, 3, {}, {logical("a", kOutput, true)}, {}}));
+            windowManager.setOutputBounds(kOutput);
+        });
+        cutefish_shell_surface_v1_set_output(desktop->shellSurface, "Cutefish-b");
+        c.sync();
+    });
+    windowManager.setDisplayManager(nullptr);
+}
+
 } // namespace
